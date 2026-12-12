@@ -310,7 +310,7 @@ export default function PresentationGenerator() {
   };
 
   const downloadPresentation = () => {
-    window.open(`${API_URL}/download/${presentationId}`, '_blank');
+    window.open(`${API_URL}/download/${presentationId}`, '_blank', 'noopener,noreferrer');
   };
 
   const updateSlideContent = (slideIndex, field, value) => {

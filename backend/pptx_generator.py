@@ -14,8 +14,9 @@ class PPTXGenerator:
     Only accepts: BMP, GIF, JPEG, PNG, TIFF, WMF
     """
     
-    # Supported image formats
-    SUPPORTED_FORMATS = ['bmp', 'gif', 'jpeg', 'jpg', 'png', 'tiff', 'tif', 'wmf']
+    # Supported image formats (WMF excluded to avoid legacy vector parser risks)
+    SUPPORTED_FORMATS = ['bmp', 'gif', 'jpeg', 'jpg', 'png', 'tiff', 'tif']
+    MAX_IMAGE_BYTES = 10 * 1024 * 1024
     
     def __init__(self, template="modern"):
         self.prs = Presentation()
@@ -93,19 +94,26 @@ class PPTXGenerator:
                                 print(f"   ⊘ Skipping unsupported format: {image_url[-20:]}")
                                 continue
                             
-                            # Try download
+                            # Try bounded download
                             try:
                                 print(f"   ↓ Downloading: {image_url[-30:]}")
-                                img_response = requests.get(image_url, timeout=15, headers={
+                                img_response = requests.get(image_url, timeout=15, stream=True, headers={
                                     'User-Agent': 'Mozilla/5.0'
                                 })
                                 if img_response.status_code == 200:
-                                    # Verify it's a valid image
+                                    chunks = []
+                                    total = 0
+                                    for chunk in img_response.iter_content(chunk_size=65536):
+                                        total += len(chunk)
+                                        if total > self.MAX_IMAGE_BYTES:
+                                            raise ValueError("Image exceeds 10 MB limit")
+                                        chunks.append(chunk)
+                                    raw_bytes = b"".join(chunks)
                                     from PIL import Image
-                                    img = Image.open(BytesIO(img_response.content))
+                                    img = Image.open(BytesIO(raw_bytes))
                                     img.verify()
                                     print(f"   ✓ Valid image: {img.format}")
-                                    return BytesIO(img_response.content)
+                                    return BytesIO(raw_bytes)
                             except Exception as e:
                                 print(f"   ✗ Download failed: {str(e)[:50]}")
                                 continue

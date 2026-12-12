@@ -2,7 +2,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 import google.generativeai as genai
 from datetime import datetime
@@ -16,12 +16,21 @@ load_dotenv()
 
 app = FastAPI(title="AutoSlideX API - Two Stage")
 
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,https://auto-slide-x.vercel.app"
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -46,13 +55,13 @@ class SlideContent(BaseModel):
     notes: Optional[str] = None
 
 class PresentationRequest(BaseModel):
-    topic: str
-    num_slides: int
-    additional_context: Optional[str] = None
+    topic: str = Field(..., min_length=1, max_length=500)
+    num_slides: int = Field(..., ge=1, le=20)
+    additional_context: Optional[str] = Field(default=None, max_length=1000)
 
 class PresentationUpdate(BaseModel):
-    presentation_id: str
-    slides: List[SlideContent]
+    presentation_id: str = Field(..., min_length=1, max_length=100)
+    slides: List[SlideContent] = Field(..., min_length=1, max_length=20)
 
 class GeneratePPTRequest(BaseModel):
     presentation_id: str
@@ -96,7 +105,10 @@ def call_gemini_with_retry(prompt: str, max_retries: int = 3) -> str:
             try:
                 print(f"   🤖 Trying: {model_name} (attempt {attempt + 1})")
                 model = genai.GenerativeModel(model_name)
-                response = model.generate_content(prompt)
+                response = model.generate_content(
+                    prompt,
+                    generation_config=genai.types.GenerationConfig(max_output_tokens=2048),
+                )
                 print(f"   ✓ Success with {model_name}")
                 return response.text.strip()
             except Exception as e:
@@ -349,9 +361,12 @@ async def generate_outline(request: PresentationRequest):
             "presentation_id": presentation_id,
             "data": presentations_db[presentation_id]
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"Generate outline error: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to generate outline")
 
 
 @app.put("/api/update-slides")
@@ -374,8 +389,11 @@ async def update_slides(request: PresentationUpdate):
             "success": True,
             "data": presentations_db[request.presentation_id]
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"Update slides error: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to update slides")
 
 
 @app.get("/api/presentation/{presentation_id}")
@@ -450,9 +468,12 @@ async def generate_ppt(request: GeneratePPTRequest):
             "download_url": f"/api/download/{request.presentation_id}",
             "file_path": filepath
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"Generate PPT error: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to generate presentation")
 
 
 @app.get("/api/download/{presentation_id}")
