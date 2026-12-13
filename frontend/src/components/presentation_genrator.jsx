@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import PromptInput from './ai-chat-input';
 import { FileText, Download, Edit2, Plus, Trash2, Save, Loader, CheckCircle2, ChevronDown } from 'lucide-react';
 
-const API_URL = 'https://autoslidex-wvg0.onrender.com/api';
+const API_URL = (import.meta.env.VITE_API_URL || 'https://autoslidex-wvg0.onrender.com/api').replace(/\/$/, '');
 
 const VERTEX_SHADER = `attribute vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
 

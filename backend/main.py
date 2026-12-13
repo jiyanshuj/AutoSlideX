@@ -1,15 +1,17 @@
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, validator
+from typing import List, Literal, Optional
+from collections import defaultdict
 import google.generativeai as genai
 from datetime import datetime
 import uuid
 import os
 import json
 import re
+import secrets
 import time
 
 load_dotenv()
@@ -25,12 +27,61 @@ ALLOWED_ORIGINS = [
     if o.strip()
 ]
 
+
+def _parse_positive_int(value: Optional[str], default: int) -> int:
+    try:
+        parsed = int(value) if value is not None else default
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+RATE_LIMIT_RPM = _parse_positive_int(os.getenv("RATE_LIMIT_RPM"), 60)
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    print(f"Unhandled error on {request.url.path}: {type(exc).__name__}")
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+@app.middleware("http")
+async def security_guard_middleware(request: Request, call_next):
+    required_token = (os.getenv("AUTOSLIDEX_API_TOKEN") or "").strip()
+    require_auth = os.getenv("REQUIRE_AUTH", "false").lower() == "true"
+    if request.url.path not in ("/", "/health") and request.method != "OPTIONS":
+        if required_token or require_auth:
+            api_key = (request.headers.get("X-API-Key") or "").strip()
+            auth_header = request.headers.get("Authorization") or ""
+            bearer = auth_header.split("Bearer ", 1)[1].strip() if auth_header.startswith("Bearer ") else ""
+            if not required_token or not (
+                (api_key and secrets.compare_digest(api_key, required_token))
+                or (bearer and secrets.compare_digest(bearer, required_token))
+            ):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    if len(_rate_buckets) > 1000:
+        stale = [ip for ip, ts in _rate_buckets.items() if not ts or (now - ts[-1]) >= 60.0]
+        for ip in stale:
+            _rate_buckets.pop(ip, None)
+    bucket = [ts for ts in _rate_buckets[client_ip] if now - ts < 60.0]
+    if len(bucket) >= RATE_LIMIT_RPM:
+        _rate_buckets[client_ip] = bucket
+        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+    bucket.append(now)
+    _rate_buckets[client_ip] = bucket
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -47,28 +98,54 @@ MODEL_FALLBACKS = [
 
 # Pydantic Models
 class SlideContent(BaseModel):
-    slide_number: int
-    title: str
-    content: List[str]
-    layout_type: str = "content"
-    image_query: Optional[str] = None
-    notes: Optional[str] = None
+    slide_number: int = Field(..., ge=1, le=50)
+    title: str = Field(..., min_length=1, max_length=200)
+    content: List[str] = Field(default_factory=list, max_length=20)
+    layout_type: Literal["content", "title"] = "content"
+    image_query: Optional[str] = Field(default=None, max_length=200)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+    @validator("title")
+    def strip_non_empty_title(cls, v):
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Slide title cannot be empty")
+        return cleaned
+
 
 class PresentationRequest(BaseModel):
     topic: str = Field(..., min_length=1, max_length=500)
     num_slides: int = Field(..., ge=1, le=20)
     additional_context: Optional[str] = Field(default=None, max_length=1000)
 
+    @validator("topic")
+    def strip_non_empty_topic(cls, v):
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Topic cannot be empty")
+        return cleaned
+
+
 class PresentationUpdate(BaseModel):
     presentation_id: str = Field(..., min_length=1, max_length=100)
     slides: List[SlideContent] = Field(..., min_length=1, max_length=20)
 
-class GeneratePPTRequest(BaseModel):
-    presentation_id: str
-    template: Optional[str] = "modern"
-    export_format: str = "pptx"
 
+class GeneratePPTRequest(BaseModel):
+    presentation_id: str = Field(..., min_length=1, max_length=100)
+    template: Optional[Literal["modern", "professional"]] = "modern"
+    export_format: Literal["pptx"] = "pptx"
+
+
+MAX_STORED_PRESENTATIONS = 200
 presentations_db = {}
+
+
+def _validate_uuid(value: str, label: str = "presentation_id") -> str:
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
 
 
 def preprocess_topic(topic: str) -> str:
@@ -109,8 +186,11 @@ def call_gemini_with_retry(prompt: str, max_retries: int = 3) -> str:
                     prompt,
                     generation_config=genai.types.GenerationConfig(max_output_tokens=2048),
                 )
+                text = getattr(response, "text", None)
+                if not text or not text.strip():
+                    raise ValueError("Empty response from model")
                 print(f"   ✓ Success with {model_name}")
-                return response.text.strip()
+                return text.strip()
             except Exception as e:
                 error_msg = str(e)
                 if '429' in error_msg or 'quota' in error_msg.lower():
@@ -152,7 +232,8 @@ def generate_short_title(topic: str) -> str:
         if len(words) > 6:
             title = " ".join(words[:5])
         return title
-    except:
+    except Exception as e:
+        print(f"   ⚠️ Title generation fallback ({type(e).__name__})")
         words = clean_topic.split()[:4]
         return " ".join(words)
 
@@ -343,7 +424,11 @@ async def generate_outline(request: PresentationRequest):
         print(f"\n✅ Preview ready: {len(slides)} headings (content will be generated on PPT creation)")
         
         presentation_id = str(uuid.uuid4())
-        
+
+        if len(presentations_db) >= MAX_STORED_PRESENTATIONS:
+            oldest_id = next(iter(presentations_db))
+            presentations_db.pop(oldest_id, None)
+
         presentations_db[presentation_id] = {
             "id": presentation_id,
             "topic": request.topic,
@@ -373,7 +458,8 @@ async def generate_outline(request: PresentationRequest):
 async def update_slides(request: PresentationUpdate):
     """Update slide titles (user customization)"""
     try:
-        if request.presentation_id not in presentations_db:
+        pid = _validate_uuid(request.presentation_id)
+        if pid not in presentations_db:
             raise HTTPException(status_code=404, detail="Not found")
         
         updated_slides = []
@@ -382,12 +468,12 @@ async def update_slides(request: PresentationUpdate):
             slide_dict["slide_number"] = idx
             updated_slides.append(slide_dict)
         
-        presentations_db[request.presentation_id]["slides"] = updated_slides
-        presentations_db[request.presentation_id]["updated_at"] = datetime.now().isoformat()
+        presentations_db[pid]["slides"] = updated_slides
+        presentations_db[pid]["updated_at"] = datetime.now().isoformat()
         
         return {
             "success": True,
-            "data": presentations_db[request.presentation_id]
+            "data": presentations_db[pid]
         }
     except HTTPException:
         raise
@@ -399,9 +485,10 @@ async def update_slides(request: PresentationUpdate):
 @app.get("/api/presentation/{presentation_id}")
 async def get_presentation(presentation_id: str):
     """Get presentation"""
-    if presentation_id not in presentations_db:
+    pid = _validate_uuid(presentation_id)
+    if pid not in presentations_db:
         raise HTTPException(status_code=404, detail="Not found")
-    return {"success": True, "data": presentations_db[presentation_id]}
+    return {"success": True, "data": presentations_db[pid]}
 
 
 @app.post("/api/generate-ppt")
@@ -410,10 +497,11 @@ async def generate_ppt(request: GeneratePPTRequest):
     STAGE 2: Generate detailed content and create PPT
     """
     try:
-        if request.presentation_id not in presentations_db:
+        pid = _validate_uuid(request.presentation_id)
+        if pid not in presentations_db:
             raise HTTPException(status_code=404, detail="Not found")
         
-        presentation_data = presentations_db[request.presentation_id]
+        presentation_data = presentations_db[pid]
         
         print(f"\n{'='*60}")
         print(f"🎨 STAGE 2: Generating Detailed Content")
@@ -452,20 +540,20 @@ async def generate_ppt(request: GeneratePPTRequest):
         output_dir = "generated_presentations"
         os.makedirs(output_dir, exist_ok=True)
         
-        filename = f"{request.presentation_id}.pptx"
+        filename = f"{pid}.pptx"
         filepath = os.path.join(output_dir, filename)
         
-        create_presentation(presentation_data, filepath, request.template)
+        create_presentation(presentation_data, filepath, request.template or "modern")
         
-        presentations_db[request.presentation_id]["pptx_url"] = filepath
-        presentations_db[request.presentation_id]["status"] = "completed"
-        presentations_db[request.presentation_id]["slides"] = updated_slides
+        presentations_db[pid]["pptx_url"] = filepath
+        presentations_db[pid]["status"] = "completed"
+        presentations_db[pid]["slides"] = updated_slides
         
         print(f"\n✅ PowerPoint created!")
         
         return {
             "success": True,
-            "download_url": f"/api/download/{request.presentation_id}",
+            "download_url": f"/api/download/{pid}",
             "file_path": filepath
         }
 
@@ -479,10 +567,11 @@ async def generate_ppt(request: GeneratePPTRequest):
 @app.get("/api/download/{presentation_id}")
 async def download_presentation(presentation_id: str):
     """Download PPT"""
-    if presentation_id not in presentations_db:
+    pid = _validate_uuid(presentation_id)
+    if pid not in presentations_db:
         raise HTTPException(status_code=404, detail="Not found")
     
-    presentation = presentations_db[presentation_id]
+    presentation = presentations_db[pid]
     
     if "pptx_url" not in presentation:
         raise HTTPException(status_code=400, detail="Not generated")
@@ -491,11 +580,12 @@ async def download_presentation(presentation_id: str):
     
     if not os.path.exists(filepath):
         raise HTTPException(status_code=404, detail="File not found")
-    
+
+    safe_title = re.sub(r"[^A-Za-z0-9._ -]", "", str(presentation.get("title", "presentation"))).strip() or "presentation"
     return FileResponse(
         filepath,
         media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        filename=f"{presentation['title']}.pptx"
+        filename=f"{safe_title[:80]}.pptx"
     )
 
 
