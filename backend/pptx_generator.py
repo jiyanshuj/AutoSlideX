@@ -5,13 +5,16 @@ from pptx.dml.color import RGBColor
 import requests
 from io import BytesIO
 from typing import Dict, List
+from urllib.parse import quote_plus, urlparse
 import os
-import re
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 class PPTXGenerator:
     """
     PowerPoint generator with split-screen layout
-    Only accepts: BMP, GIF, JPEG, PNG, TIFF, WMF
+    Only accepts: BMP, GIF, JPEG, PNG, TIFF
     """
     
     # Supported image formats (WMF excluded to avoid legacy vector parser risks)
@@ -54,10 +57,41 @@ class PPTXGenerator:
         url_lower = url.lower()
         return any(url_lower.endswith(f'.{fmt}') for fmt in self.SUPPORTED_FORMATS)
     
+    def _download_validated_image(self, image_url: str, timeout: int = 15):
+        """Download an image over HTTPS with size bounds and PIL format verification."""
+        parsed = urlparse(image_url or "")
+        if parsed.scheme != "https" or not parsed.netloc:
+            return None
+        img_response = requests.get(
+            image_url,
+            timeout=timeout,
+            stream=True,
+            headers={'User-Agent': 'Mozilla/5.0'},
+        )
+        if img_response.status_code != 200:
+            return None
+        chunks = []
+        total = 0
+        for chunk in img_response.iter_content(chunk_size=65536):
+            total += len(chunk)
+            if total > self.MAX_IMAGE_BYTES:
+                raise ValueError("Image exceeds 10 MB limit")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        img = Image.open(BytesIO(raw_bytes))
+        fmt = (img.format or "").upper()
+        width, height = img.size
+        if width * height > 25_000_000:
+            raise ValueError("Image pixel dimensions exceed limit")
+        img.verify()
+        if fmt not in {"BMP", "GIF", "JPEG", "PNG", "TIFF"}:
+            return None
+        return BytesIO(raw_bytes)
+
     def _get_image_from_google(self, query: str, max_attempts: int = 3):
         """
         Search Google Images with format filtering
-        Only returns: BMP, GIF, JPEG, PNG, TIFF, WMF
+        Only returns: BMP, GIF, JPEG, PNG, TIFF
         """
         for attempt in range(max_attempts):
             try:
@@ -97,25 +131,11 @@ class PPTXGenerator:
                             # Try bounded download
                             try:
                                 print(f"   ↓ Downloading: {image_url[-30:]}")
-                                img_response = requests.get(image_url, timeout=15, stream=True, headers={
-                                    'User-Agent': 'Mozilla/5.0'
-                                })
-                                if img_response.status_code == 200:
-                                    chunks = []
-                                    total = 0
-                                    for chunk in img_response.iter_content(chunk_size=65536):
-                                        total += len(chunk)
-                                        if total > self.MAX_IMAGE_BYTES:
-                                            raise ValueError("Image exceeds 10 MB limit")
-                                        chunks.append(chunk)
-                                    raw_bytes = b"".join(chunks)
-                                    from PIL import Image
-                                    img = Image.open(BytesIO(raw_bytes))
-                                    img.verify()
-                                    print(f"   ✓ Valid image: {img.format}")
-                                    return BytesIO(raw_bytes)
+                                img_io = self._download_validated_image(image_url, timeout=15)
+                                if img_io:
+                                    return img_io
                             except Exception as e:
-                                print(f"   ✗ Download failed: {str(e)[:50]}")
+                                print(f"   ✗ Download failed: {type(e).__name__}")
                                 continue
                         
                         print(f"   ⚠️ No valid images in results")
@@ -127,7 +147,7 @@ class PPTXGenerator:
                     print(f"   ✗ API error: {response.status_code}")
                 
             except Exception as e:
-                print(f"   ✗ Error: {str(e)[:50]}")
+                print(f"   ✗ Error: {type(e).__name__}")
             
             # Retry with modified query
             if attempt < max_attempts - 1:
@@ -140,15 +160,11 @@ class PPTXGenerator:
         """Unsplash fallback"""
         try:
             print(f"🔄 Unsplash fallback: '{query}'")
-            clean_query = query.replace(' ', ',')
+            clean_query = quote_plus(query.replace(' ', ','))
             image_url = f"https://source.unsplash.com/1600x900/?{clean_query}"
-            
-            response = requests.get(image_url, timeout=10, allow_redirects=True)
-            if response.status_code == 200:
-                print(f"   ✓ Downloaded from Unsplash")
-                return BytesIO(response.content)
+            return self._download_validated_image(image_url, timeout=10)
         except Exception as e:
-            print(f"   ✗ Unsplash error: {e}")
+            print(f"   ✗ Unsplash error: {type(e).__name__}")
         return None
     
     def _get_fallback_image(self, query: str):
@@ -157,13 +173,9 @@ class PPTXGenerator:
             seed_num = abs(hash(query)) % 1000
             image_url = f"https://picsum.photos/seed/{seed_num}/1600/900"
             print(f"🔄 Picsum fallback...")
-            
-            response = requests.get(image_url, timeout=10, allow_redirects=True)
-            if response.status_code == 200:
-                print(f"   ✓ Fallback image")
-                return BytesIO(response.content)
+            return self._download_validated_image(image_url, timeout=10)
         except Exception as e:
-            print(f"   ✗ Picsum error: {e}")
+            print(f"   ✗ Picsum error: {type(e).__name__}")
         return None
     
     def _get_image(self, query: str):
@@ -188,10 +200,8 @@ class PPTXGenerator:
         
         # Ultimate fallback
         try:
-            response = requests.get("https://picsum.photos/1600/900", timeout=10, allow_redirects=True)
-            if response.status_code == 200:
-                return BytesIO(response.content)
-        except:
+            return self._download_validated_image("https://picsum.photos/1600/900", timeout=10)
+        except Exception:
             pass
         
         return None
@@ -380,7 +390,7 @@ def create_presentation(presentation_data: Dict, output_path: str, template: str
     print(f"✅ Saved: {output_path}")
     print(f"📊 Slides: {len(presentation_data['slides']) + 2}")
     print(f"🎨 Layout: Image LEFT + Content RIGHT")
-    print(f"📸 Formats: BMP, GIF, JPEG, PNG, TIFF, WMF only")
+    print(f"📸 Formats: BMP, GIF, JPEG, PNG, TIFF only")
     print(f"{'='*60}\n")
     
     return output_path
